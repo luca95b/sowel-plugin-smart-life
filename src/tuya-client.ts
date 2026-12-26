@@ -58,6 +58,8 @@ export interface TuyaDevice {
   product_name?: string;
   online: boolean;
   status: Status[];
+  /** Opens the device on the local network. */
+  local_key?: string;
 }
 
 /** How one numbered data point of the live messages maps to a status code. */

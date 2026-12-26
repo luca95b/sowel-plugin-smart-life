@@ -1,7 +1,7 @@
 {
-  "name": "sowel-plugin-tuya-cloud",
+  "name": "sowel-plugin-smart-life",
   "version": "0.1.0",
-  "description": "Sowel plugin: Tuya / Smart Life devices through the Tuya cloud",
+  "description": "Sowel plugin: Smart Life / Tuya devices, through the cloud or over the local network",
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
@@ -10,7 +10,8 @@
     "login": "npm run --silent build && node dist/login.js"
   },
   "dependencies": {
-    "mqtt": "^5.17.0"
+    "mqtt": "^5.17.0",
+    "tuyapi": "7.7.1"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

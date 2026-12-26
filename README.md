@@ -1,23 +1,25 @@
-# sowel-plugin-tuya-cloud
+# sowel-plugin-smart-life
 
-Sowel integration for **Tuya / Smart Life** devices through the Tuya cloud. Made for plugs and
-thermostats. You choose how to sign in: a QR code scanned with the app, or your own Tuya developer project.
+Sowel integration for **Smart Life / Tuya** devices. Made for plugs and thermostats. You choose how to reach
+them: through the Tuya cloud, with a QR code scanned with the app or your own Tuya developer project, or over
+the local network.
 
-For a Tuya device over the local network, without the cloud, see
-[sowel-plugin-tuya](https://github.com/mchacher/sowel-plugin-tuya).
+For the dé EV charger, see [sowel-plugin-tuya](https://github.com/mchacher/sowel-plugin-tuya).
 
 ## Setup
 
-Install it in Sowel from **Connections > Add > Personal sources**: `luca95b/sowel-plugin-tuya-cloud`.
+Install it in Sowel from **Connections > Add > Personal sources**: `luca95b/sowel-plugin-smart-life`.
 
-Pair the devices with the Smart Life or Tuya Smart app, as usual. Then sign in one of these two ways.
+Pair the devices with the Smart Life or Tuya Smart app, as usual. Then choose a way to reach them. The local network can be added to either sign-in, or used alone.
 
-| | QR code | Developer project |
-| --- | --- | --- |
-| Setup | Short | Longer: a Tuya developer account |
-| Limit | Uses Home Assistant's identifier: Tuya may block it at any time | Free trial, to extend about every six months |
-| Changes made in the app | Live | Within three minutes |
-| Energy (`energy`, Wh) | Yes | No |
+| | QR code | Developer project | Local network |
+| --- | --- | --- | --- |
+| Setup | Short | Longer: a Tuya developer account | An address per device, and its key when used alone |
+| Devices | All | All | Two models for now, see below |
+| Limit | Uses Home Assistant's identifier: Tuya may block it at any time | Free trial, to extend about every six months | One local connection per device |
+| Changes | Live | Within three minutes | Live |
+| Power of a plug | Now and then | Now and then | Live |
+| Energy (`energy`, Wh) | Yes | No | Yes |
 
 ### With the QR code
 
@@ -25,8 +27,8 @@ Pair the devices with the Smart Life or Tuya Smart app, as usual. Then sign in o
 2. On a computer with Node.js 20 or later:
 
    ```bash
-   git clone https://github.com/luca95b/sowel-plugin-tuya-cloud.git
-   cd sowel-plugin-tuya-cloud
+   git clone https://github.com/luca95b/sowel-plugin-smart-life.git
+   cd sowel-plugin-smart-life
    npm install
    npm run login -- <user code>
    ```
@@ -51,6 +53,31 @@ When Tuya answers that the service has expired, extend the trial of IoT Core in 
 allows about 26,000 requests a month and the control of 10 devices; Sowel makes about 15,000, plus three
 for each order.
 
+### Over the local network
+
+Supported for now, tested on protocol 3.3:
+
+- one-socket metering plugs with on/off, current, power and voltage on data points 1, 18, 19 and 20;
+- the LEDLUX "Smart boiler" thermostat.
+
+Give each device a fixed address in your router, then list them in **Local devices**, separated by commas:
+
+```
+Kitchen plug = <its IP address>, Bedroom thermostat = <its IP address>
+```
+
+Add `3.4` or `3.5` after the address of a device that speaks another protocol version.
+
+- **With a sign-in**, use the names of the app. The keys come from your account. A device takes its values
+  and orders locally, and falls back to the cloud when it does not answer. What only the cloud gives, such
+  as a thermostat's `mode`, still comes from there.
+- **Alone**, use the Tuya device ids instead of the names, and fill in **Local keys**: one per device, in the
+  same order, separated by spaces. Both are in a Tuya developer project. Sowel then makes no request to Tuya.
+  A device paired again has a new key.
+
+The devices themselves keep talking to Tuya's servers, whatever Sowel does, unless your router stops them.
+Close other programs that use the local connection of the same device.
+
 ## What Sowel gets
 
 - **Plugs**: on/off, and power, current and voltage when the plug measures them.
@@ -64,11 +91,11 @@ That first order is reported as not confirmed by Sowel; the next ones move by th
 With the QR code, changes arrive live and everything is read again every ten minutes. With a developer
 project, everything is read every three minutes and right after an order.
 
-Many plugs send their power only now and then, and their energy every half hour. The energy is the
+Through the cloud, many plugs send their power only now and then, and their energy every half hour. The energy is the
 reliable figure: Sowel gets each increment (`energy`, Wh) at the half hour it covers. What a plug
 measures while Sowel is off is lost. The power reads 0 W when the plug is off, and is unknown after it
 is switched back on, until the plug measures again. Do not run a recipe that decides on the power
-(appliance cycle, runtime guard, solar surplus) on such a plug.
+(appliance cycle, runtime guard, solar surplus) on a plug reached through the cloud.
 
 ## Limits
 
@@ -87,6 +114,9 @@ is switched back on, until the plug measures again. Do not run a recipe that dec
 
 ## License
 
-AGPL-3.0. The protocol is ported from
+AGPL-3.0. The local connection is adapted from
+[sowel-plugin-tuya](https://github.com/mchacher/sowel-plugin-tuya) by mchacher (AGPL-3.0), and the
+thermostat's data points come from [tuya-local](https://github.com/make-all/tuya-local). The cloud protocol
+is ported from
 [tuya-device-sharing-sdk](https://github.com/tuya/tuya-device-sharing-sdk) (MIT, see
 `THIRD-PARTY-NOTICES`). Not affiliated with Tuya or Home Assistant.

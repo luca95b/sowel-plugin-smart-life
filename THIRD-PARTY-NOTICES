@@ -1,3 +1,6 @@
+src/local/ is adapted from mchacher/sowel-plugin-tuya
+(https://github.com/mchacher/sowel-plugin-tuya), under the AGPL-3.0, the license of this plugin.
+
 src/tuya-client.ts is ported from tuya/tuya-device-sharing-sdk
 (https://github.com/tuya/tuya-device-sharing-sdk), under this license:
 

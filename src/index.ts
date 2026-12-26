@@ -1,12 +1,19 @@
 /**
- * Sowel plugin: Tuya / Smart Life devices through the Tuya cloud. Two ways to sign in: a QR code, the way
- * Home Assistant does it, or the user's own Tuya developer project.
+ * Sowel plugin: Smart Life / Tuya devices. Through the Tuya cloud, with two ways to sign in: a QR code, the
+ * way Home Assistant does it, or the user's own Tuya developer project. Or over the local network, alone or
+ * along with the cloud: a device reached locally then takes its values and orders there, and falls back.
  *
  * QR code: all devices are read at start, at each reconnection and every ten minutes; changes come over MQTT.
  * Developer project: all devices are read every three minutes and after each order.
  */
 
 import { connect, type IClientOptions, type MqttClient } from "mqtt";
+import { readLocalDevices, type LocalDevice } from "./local/config.js";
+import { NAMED_QUERY } from "./local/profiles/index.js";
+import type { Dps, ProductProfile } from "./local/profiles/profile.js";
+import { LocalSession } from "./local/session.js";
+import type { TransportOptions, TuyaTransport } from "./local/transport.js";
+import { TuyapiTransport } from "./local/tuyapi-transport.js";
 import { DeviceMap, stepFrom, type DiscoveredData, type DiscoveredOrder } from "./mapping.js";
 import type { PlugReadings } from "./plug.js";
 import { DeveloperClient, hostOf } from "./developer-client.js";
@@ -64,7 +71,7 @@ interface IntegrationSettingDef {
   defaultValue?: string;
 }
 
-const INTEGRATION_ID = "tuya_cloud";
+const INTEGRATION_ID = "smart_life";
 const PREFIX = `integration.${INTEGRATION_ID}.`;
 const RESYNC_EVERY_MS = 10 * 60_000;
 /** Tuya's free trial allows about 26,000 requests a month: this takes 15,000. */
@@ -78,12 +85,17 @@ const OFFLINE_AFTER = 3;
 /** A device may echo an order before it settles on the value it really applies. */
 const SETTLE_MS = 10_000;
 
-/** Mirrored in manifest.json. Either the session code, or the Access ID and Secret, which win. */
+/**
+ * Mirrored in manifest.json. The Access ID and Secret win over the session code.
+ * Sowel's audit log hides a value only when its key says "token" or "secret".
+ */
 const SETTINGS: IntegrationSettingDef[] = [
-  { key: "session", label: "Session code", type: "password", required: false },
+  { key: "session_token", label: "Session code", type: "password", required: false },
   { key: "access_id", label: "Access ID", type: "text", required: false },
   { key: "access_secret", label: "Access Secret", type: "password", required: false },
   { key: "region", label: "Data center", type: "text", required: false, defaultValue: "eu" },
+  { key: "local_devices", label: "Local devices", type: "text", required: false },
+  { key: "local_secrets", label: "Local keys", type: "password", required: false },
 ];
 
 interface Known {
@@ -97,6 +109,18 @@ interface Known {
   reported: Map<string, unknown>;
   settling: Map<string, NodeJS.Timeout>;
 }
+
+/** A device reached over the local network. */
+interface Local {
+  sourceId: string;
+  key: string;
+  session: LocalSession;
+  /** What it gives, once recognised. */
+  profile: ProductProfile | null;
+  dps: Dps;
+}
+
+export type OpenTransport = (options: TransportOptions) => TuyaTransport;
 
 export type MqttConnect = (url: string, options: IClientOptions) => MqttClient;
 
@@ -113,13 +137,17 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-class TuyaCloudPlugin {
+class SmartLifePlugin {
   readonly id = INTEGRATION_ID;
-  readonly name = "Tuya (cloud)";
-  readonly description = "Tuya and Smart Life devices through the Tuya cloud";
+  readonly name = "Smart Life / Tuya";
+  readonly description = "Smart Life and Tuya devices, through the cloud or over the local network";
   readonly icon = "Plug";
 
   private readonly devices = new Map<string, Known>();
+  /** Both by Tuya device id. */
+  private readonly locals = new Map<string, Local>();
+  private localDevices: LocalDevice[] = [];
+  private readonly unknownRefs = new Set<string>();
   private client: Cloud | null = null;
   private stopper: AbortController | null = null;
   private status: IntegrationStatus = "disconnected";
@@ -131,6 +159,7 @@ class TuyaCloudPlugin {
     private readonly deps: PluginDeps,
     private readonly fetchFn?: typeof fetch,
     private readonly connectFn: MqttConnect = connect,
+    private readonly openTransport: OpenTransport = (options) => new TuyapiTransport(options),
   ) {}
 
   getStatus(): IntegrationStatus {
@@ -142,7 +171,11 @@ class TuyaCloudPlugin {
   }
 
   isConfigured(): boolean {
-    return Boolean(this.get("session")) || this.hasProject();
+    return this.hasSignIn() || Boolean(this.get("local_devices")?.trim());
+  }
+
+  private hasSignIn(): boolean {
+    return Boolean(this.get("session_token")) || this.hasProject();
   }
 
   getSettingsSchema(): IntegrationSettingDef[] {
@@ -152,13 +185,28 @@ class TuyaCloudPlugin {
   async start(): Promise<void> {
     if (this.stopper) await this.stop();
     if (!this.isConfigured()) return;
+    try {
+      this.localDevices = readLocalDevices(this.get("local_devices") ?? "", this.get("local_secrets") ?? "");
+      if (!this.hasSignIn() && this.localDevices.some((d) => d.key === null)) {
+        throw new Error("Without a sign-in, the local devices need their local keys");
+      }
+    } catch (err) {
+      this.setStatus("error", err instanceof Error ? err.message : String(err));
+      return;
+    }
+    if (!this.hasSignIn()) {
+      for (const device of this.localDevices) this.openLocal(device.ref, this.sourceIdOf({ id: device.ref, name: "" }), device);
+      this.onLocalStatus();
+      this.deps.logger.info({ devices: this.locals.size }, "Smart Life plugin started, local network only");
+      return;
+    }
     const stopper = new AbortController();
     const client = this.hasProject() ? this.projectClient() : this.sessionClient(stopper);
     if (!client) return;
     this.stopper = stopper;
     this.client = client;
     void this.run(client, stopper.signal);
-    this.deps.logger.info({}, "Tuya cloud plugin started");
+    this.deps.logger.info({}, "Smart Life plugin started");
   }
 
   private hasProject(): boolean {
@@ -178,7 +226,7 @@ class TuyaCloudPlugin {
   }
 
   private sessionClient(stopper: AbortController): Cloud | null {
-    const session = decodeSession(this.get("session") ?? "");
+    const session = decodeSession(this.get("session_token") ?? "");
     if (!session) {
       this.setStatus("error", "The session code is not valid. Run the login command again");
       return null;
@@ -188,7 +236,7 @@ class TuyaCloudPlugin {
       session,
       // A client replaced meanwhile must not overwrite a newer session.
       (next) => {
-        if (this.stopper === stopper) this.deps.settingsManager.set(`${PREFIX}session`, encodeSession(next));
+        if (this.stopper === stopper) this.deps.settingsManager.set(`${PREFIX}session_token`, encodeSession(next));
       },
       this.fetchFn,
     );
@@ -199,10 +247,13 @@ class TuyaCloudPlugin {
     this.rereads.forEach((timer) => clearTimeout(timer));
     this.stopper = null;
     this.client = null;
+    for (const local of this.locals.values()) local.session.stop();
+    this.locals.clear();
+    this.unknownRefs.clear();
     for (const known of this.devices.values()) known.settling.forEach((timer) => clearTimeout(timer));
     this.devices.clear();
     this.setStatus("disconnected", null);
-    this.deps.logger.info({}, "Tuya cloud plugin stopped");
+    this.deps.logger.info({}, "Smart Life plugin stopped");
   }
 
   async refresh(): Promise<void> {
@@ -210,6 +261,8 @@ class TuyaCloudPlugin {
   }
 
   async executeOrder(device: { sourceDeviceId: string }, orderKey: string, value: unknown): Promise<void> {
+    const local = this.localOf(device.sourceDeviceId);
+    if (local?.session.online && local.session.takes(orderKey)) return local.session.executeOrder(orderKey, value);
     const entry = [...this.devices].find(([, known]) => known.sourceId === device.sourceDeviceId);
     if (!entry || !this.client) throw new Error(`Tuya device ${device.sourceDeviceId} is not available`);
     const [id, known] = entry;
@@ -220,6 +273,85 @@ class TuyaCloudPlugin {
     if (known.map.isSetpoint(orderKey)) {
       this.watchSetpoint(id, known, orderKey, known.map.decode([command])[orderKey]);
     }
+  }
+
+  /** Opens the local connection of the devices listed, with the key the cloud gives when the user gave none. */
+  private openLocals(devices: TuyaDevice[]): void {
+    for (const wanted of this.localDevices) {
+      const ref = wanted.ref.toLowerCase();
+      const device = devices.find((d) =>
+        [d.id, d.name.trim(), this.devices.get(d.id)?.sourceId].some((name) => name?.toLowerCase() === ref),
+      );
+      const known = device && this.devices.get(device.id);
+      const key = wanted.key ?? device?.local_key;
+      if (!device || !known || !key) {
+        if (this.unknownRefs.has(ref)) continue;
+        this.unknownRefs.add(ref);
+        this.deps.logger.warn(
+          { device: wanted.ref },
+          device ? "Tuya gives no local key for this device" : "No device of this name in the Tuya account",
+        );
+        continue;
+      }
+      this.openLocal(device.id, known.sourceId, { ...wanted, key });
+    }
+  }
+
+  private openLocal(id: string, sourceId: string, { host, version, key }: LocalDevice): void {
+    const current = this.locals.get(id);
+    // A device paired again has a new key.
+    if (!key || current?.key === key) return;
+    current?.session.stop();
+    const session = new LocalSession({
+      device: sourceId,
+      transport: this.openTransport({ host, deviceId: id, localKey: key, protocolVersion: version, ...NAMED_QUERY }),
+      logger: this.deps.logger,
+      secret: key,
+      onRecognised: (profile, dps) => {
+        local.profile = profile;
+        local.dps = dps;
+        this.declareLocal(id, local);
+      },
+      onData: (data, sourceTimestamp) => this.send(sourceId, data, sourceTimestamp),
+      onChange: () => this.onLocalChange(id, local),
+    });
+    const local: Local = { sourceId, key, session, profile: null, dps: {} };
+    this.locals.set(id, local);
+    session.start();
+  }
+
+  private declareLocal(id: string, { sourceId, profile, dps }: Local): void {
+    const known = this.devices.get(id);
+    if (known) return this.declare(known);
+    if (!profile) return;
+    this.deps.deviceManager.upsertFromDiscovery(INTEGRATION_ID, INTEGRATION_ID, {
+      friendlyName: sourceId,
+      manufacturer: "Tuya",
+      model: profile.model,
+      data: profile.data,
+      orders: profile.orders(dps),
+    });
+  }
+
+  private onLocalChange(id: string, { sourceId, session }: Local): void {
+    const known = this.devices.get(id);
+    if (session.online || !known) {
+      this.deps.deviceManager.updateDeviceStatus(INTEGRATION_ID, sourceId, session.online ? "online" : "offline");
+    } else {
+      // Back to the cloud.
+      this.setOnline(known, known.online);
+      this.refresh().catch((err: unknown) => this.deps.logger.warn({ err }, "Could not read the Tuya devices"));
+    }
+    if (!this.client) this.onLocalStatus();
+  }
+
+  /** The integration's status when there is no cloud. */
+  private onLocalStatus(): void {
+    const sessions = [...this.locals.values()];
+    const problem = sessions.find((l) => l.session.problem);
+    if (problem) this.setStatus("error", `${problem.sourceId}: ${problem.session.problem}`);
+    else if (sessions.some((l) => l.session.online)) this.setStatus("connected", null);
+    else this.setStatus("disconnected", "No local device answers yet: check their address, key and power");
   }
 
   private rereadSoon(): void {
@@ -369,7 +501,8 @@ class TuyaCloudPlugin {
 
   private async readAll(client: Cloud, signal: AbortSignal): Promise<void> {
     const seen = new Set<string>();
-    for (const device of await client.getDevices()) {
+    const devices = await client.getDevices();
+    for (const device of devices) {
       const known = this.devices.get(device.id) ?? (await this.discover(client, device));
       if (signal.aborted) return;
       this.devices.set(device.id, known);
@@ -385,9 +518,12 @@ class TuyaCloudPlugin {
     }
     for (const [id, known] of this.devices) {
       if (seen.has(id)) continue;
+      this.locals.get(id)?.session.stop();
+      this.locals.delete(id);
       this.setOnline(known, false);
       this.devices.delete(id);
     }
+    this.openLocals(devices);
   }
 
   private async discover(client: Cloud, device: TuyaDevice): Promise<Known> {
@@ -414,16 +550,22 @@ class TuyaCloudPlugin {
   }
 
   private declare({ sourceId, model, map }: Known): void {
+    // The local network can give more than the cloud, the energy of a developer project for one.
+    const local = this.localOf(sourceId)?.profile?.data ?? [];
     this.deps.deviceManager.upsertFromDiscovery(INTEGRATION_ID, INTEGRATION_ID, {
       friendlyName: sourceId,
       manufacturer: "Tuya",
       model,
-      data: map.data,
+      data: [...map.data, ...local.filter((d) => map.data.every(({ key }) => key !== d.key))],
       orders: map.orders,
     });
   }
 
-  private sourceIdOf(device: TuyaDevice): string {
+  private localOf(sourceId: string): Local | undefined {
+    return [...this.locals.values()].find((local) => local.sourceId === sourceId);
+  }
+
+  private sourceIdOf(device: Pick<TuyaDevice, "id" | "name">): string {
     const key = `name.${device.id}`;
     const stored = this.get(key);
     if (stored) return stored;
@@ -435,12 +577,21 @@ class TuyaCloudPlugin {
     return sourceId;
   }
 
+  /** What the cloud says. What the local network gives is left to it, or the energy would count twice. */
   private publish(known: Known, data: Record<string, unknown>, sourceTimestamp?: number): void {
     if (Object.keys(data).length === 0) return;
     known.online = true;
+    const local = this.localOf(known.sourceId)?.session;
+    const rest = local?.online
+      ? Object.fromEntries(Object.entries(data).filter(([key]) => !local.gives(key)))
+      : data;
+    if (Object.keys(rest).length > 0) this.send(known.sourceId, rest, sourceTimestamp);
+  }
+
+  private send(sourceId: string, data: Record<string, unknown>, sourceTimestamp?: number): void {
     this.deps.deviceManager.updateDeviceData(
       INTEGRATION_ID,
-      known.sourceId,
+      sourceId,
       data,
       ...(sourceTimestamp === undefined ? [] : [sourceTimestamp]),
     );
@@ -448,6 +599,7 @@ class TuyaCloudPlugin {
 
   private setOnline(known: Known, online: boolean): void {
     known.online = online;
+    if (this.localOf(known.sourceId)?.session.online) return;
     this.deps.deviceManager.updateDeviceStatus(INTEGRATION_ID, known.sourceId, online ? "online" : "offline");
   }
 
@@ -475,6 +627,7 @@ export function createPlugin(
   deps: PluginDeps,
   fetchFn?: typeof fetch,
   connectFn?: MqttConnect,
-): TuyaCloudPlugin {
-  return new TuyaCloudPlugin(deps, fetchFn, connectFn);
+  openTransport?: OpenTransport,
+): SmartLifePlugin {
+  return new SmartLifePlugin(deps, fetchFn, connectFn, openTransport);
 }

@@ -1,7 +1,11 @@
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPlugin, type MqttConnect } from "./index.js";
 import { sign } from "./developer-client.js";
+import { readLocalDevices } from "./local/config.js";
+import type { Dps } from "./local/profiles/profile.js";
+import type { TransportOptions, TuyaTransport } from "./local/transport.js";
 import { DeviceMap, stepFrom } from "./mapping.js";
 import { decodeSession, decrypt, encodeSession, encrypt, requestKeys } from "./tuya-client.js";
 
@@ -95,8 +99,31 @@ class FakeMqtt extends EventEmitter {
   end() {}
 }
 
+/** A device on the local network. */
+class FakeTransport implements TuyaTransport {
+  reads = 0;
+  writes: Dps[] = [];
+  down = false;
+  private dpsCb: (dps: Dps) => void = () => undefined;
+  private lostCb: () => void = () => undefined;
+  constructor(public state: Dps) {}
+  async connect() { if (this.down) throw new Error("connect EHOSTUNREACH"); }
+  disconnect() {}
+  async getAll() { this.reads++; return { ...this.state }; }
+  async set(dps: Dps) { this.writes.push(dps); this.state = { ...this.state, ...dps }; }
+  onDps(cb: (dps: Dps) => void) { this.dpsCb = cb; }
+  onDisconnected(cb: () => void) { this.lostCb = cb; }
+  onError() {}
+  push(dps: Dps) { this.state = { ...this.state, ...dps }; this.dpsCb(dps); }
+  lose() { this.down = true; this.lostCb(); }
+}
+const LOCAL_KEY = ["TEST", "ONLY", "KEY", "01"].join("_");
+const LOCAL_PLUG: Dps = { "1": true, "17": 9, "18": 80, "19": 173, "20": 2351 };
+
 function setup(over = {}) {
-  const settings = new Map([["integration.tuya_cloud.session", encodeSession(session(over))]]);
+  const local = new FakeTransport(LOCAL_PLUG);
+  const opened: TransportOptions[] = [];
+  const settings = new Map([["integration.smart_life.session_token", encodeSession(session(over))]]);
   const state = {
     refreshToken: "rt", refreshes: 0, down: false, specs: PLUG as object, reportTypes: [] as object[], commands: [] as unknown[],
     device: { id: "dev1", name: "Plug", category: "cz", online: true, status: [{ code: "switch_1", value: false }] },
@@ -138,13 +165,13 @@ function setup(over = {}) {
   const plugin = createPlugin(
     { logger, eventBus: { emit: vi.fn() }, deviceManager, pluginDir: "/tmp",
       settingsManager: { get: (k) => settings.get(k), set: (k, v) => void settings.set(k, v) } },
-    fetchFn, connectFn,
+    fetchFn, connectFn, (options) => { opened.push(options); return local; },
   );
   const live = (message: unknown) => clients.at(-1)!.emit("message", "t", Buffer.from(JSON.stringify(message)));
-  return { plugin, settings, state, clients, urls, logger, deviceManager, live };
+  return { local, opened, plugin, settings, state, clients, urls, logger, deviceManager, live };
 }
 
-describe("Tuya cloud plugin", () => {
+describe("Smart Life plugin", () => {
   let t: ReturnType<typeof setup>;
   const begin = async (over = {}, before?: () => void) => {
     t = setup(over);
@@ -160,11 +187,11 @@ describe("Tuya cloud plugin", () => {
     expect(t.plugin.getStatus()).toBe("connected");
     expect(t.urls[0]).toBe("mqtts://mq.test:8883");
     expect(t.clients[0].topics).toEqual(["own/7", "dev/dev1/pen"]);
-    expect(t.deviceManager.updateDeviceData).toHaveBeenLastCalledWith("tuya_cloud", "Plug", { switch_1: false, power: 0, current: 0 });
+    expect(t.deviceManager.updateDeviceData).toHaveBeenLastCalledWith("smart_life", "Plug", { switch_1: false, power: 0, current: 0 });
     t.live({ protocol: 4, data: { devId: "dev1", status: [{ dpId: 1, value: true }] } });
-    expect(t.deviceManager.updateDeviceData).toHaveBeenLastCalledWith("tuya_cloud", "Plug", { switch_1: true, power: null, current: null });
+    expect(t.deviceManager.updateDeviceData).toHaveBeenLastCalledWith("smart_life", "Plug", { switch_1: true, power: null, current: null });
     t.live({ protocol: 20, data: { bizCode: "offline", bizData: { devId: "dev1" } } });
-    expect(t.deviceManager.updateDeviceStatus).toHaveBeenLastCalledWith("tuya_cloud", "Plug", "offline");
+    expect(t.deviceManager.updateDeviceStatus).toHaveBeenLastCalledWith("smart_life", "Plug", "offline");
     await expect(t.plugin.executeOrder({ sourceDeviceId: "Plug" }, "switch_1", true)).rejects.toThrow("offline");
     t.clients[0].emit("message", "t", Buffer.from("not json"));
     expect(t.logger.error).toHaveBeenCalled();
@@ -179,7 +206,7 @@ describe("Tuya cloud plugin", () => {
   it("refreshes an expired session once and stores it", async () => {
     await begin({ expiresAt: 0 });
     expect(t.state.refreshes).toBe(1);
-    expect(decodeSession(t.settings.get("integration.tuya_cloud.session")!)).toMatchObject({ accessToken: "at2", refreshToken: "rt2" });
+    expect(decodeSession(t.settings.get("integration.smart_life.session_token")!)).toMatchObject({ accessToken: "at2", refreshToken: "rt2" });
     expect(t.plugin.getStatus()).toBe("connected");
   });
 
@@ -189,7 +216,7 @@ describe("Tuya cloud plugin", () => {
     t.clients[0].emit("close");
     await vi.advanceTimersByTimeAsync(40_000);
     expect(t.plugin.getStatus()).toBe("disconnected");
-    expect(t.deviceManager.updateDeviceStatus).toHaveBeenLastCalledWith("tuya_cloud", "Plug", "offline");
+    expect(t.deviceManager.updateDeviceStatus).toHaveBeenLastCalledWith("smart_life", "Plug", "offline");
     t.state.down = false;
     await vi.advanceTimersByTimeAsync(60_000);
     expect(t.plugin.getStatus()).toBe("connected");
@@ -202,7 +229,7 @@ describe("Tuya cloud plugin", () => {
     t.deviceManager.updateDeviceData.mockClear();
     await t.plugin.start();
     await vi.advanceTimersByTimeAsync(20);
-    expect(t.deviceManager.updateDeviceStatus).toHaveBeenLastCalledWith("tuya_cloud", "Plug", "offline");
+    expect(t.deviceManager.updateDeviceStatus).toHaveBeenLastCalledWith("smart_life", "Plug", "offline");
     expect(t.deviceManager.updateDeviceData).not.toHaveBeenCalled();
   });
 
@@ -340,8 +367,129 @@ describe("Tuya cloud plugin", () => {
     });
   });
 
+  describe("over the local network too", () => {
+    const calls = () => t.deviceManager.updateDeviceData.mock.calls.map(([, , ...rest]) => rest);
+    const energies = () => calls().filter(([data]) => "energy" in (data as object));
+    const beginBoth = () =>
+      begin({}, () => {
+        t.settings.set("integration.smart_life.local_devices", "plug = plug-1.local");
+        t.state.device = { ...t.state.device, local_key: LOCAL_KEY } as never;
+      });
+
+    it("takes the key from the account, and the values from the device", async () => {
+      await beginBoth();
+      expect(t.opened).toMatchObject([{ host: "plug-1.local", deviceId: "dev1", localKey: LOCAL_KEY, protocolVersion: "3.3" }]);
+      expect(calls().at(-1)).toEqual([{ switch_1: true, power: 17.3, current: 0.08, voltage: 235.1 }]);
+      expect(t.deviceManager.upsertFromDiscovery.mock.lastCall![1]).toBe("smart_life");
+      const declared = t.deviceManager.upsertFromDiscovery.mock.lastCall![2] as { data: { key: string }[] };
+      expect(declared.data.map((d) => d.key)).toEqual(["switch_1", "power", "current", "voltage", "energy"]);
+      const before = calls().length;
+      t.live({ protocol: 4, data: { devId: "dev1", status: [{ code: "switch_1", value: false }] } });
+      expect(calls()).toHaveLength(before);
+    });
+
+    it("counts a pushed increment once, equal ones too, but not the one a read repeats", async () => {
+      await beginBoth();
+      t.local.push({ "17": 9 });
+      expect(energies()).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(10_000);
+      t.local.push({ "17": 9 });
+      const first = Math.floor(Date.now() / 1000);
+      await vi.advanceTimersByTimeAsync(20 * 60_000);
+      t.local.push({ "17": 9 });
+      expect(energies()).toEqual([[{ energy: 9 }, first - 1800], [{ energy: 9 }, first]]);
+      expect(t.local.reads).toBe(1);
+    });
+
+    it("sends the orders there, and through the cloud when it is lost", async () => {
+      await beginBoth();
+      const order = t.plugin.executeOrder({ sourceDeviceId: "Plug" }, "switch_1", "OFF");
+      await vi.advanceTimersByTimeAsync(1_000);
+      await order;
+      expect(t.local.writes).toEqual([{ "1": false }]);
+      expect(t.state.commands).toEqual([]);
+      t.local.lose();
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(t.deviceManager.updateDeviceStatus).toHaveBeenLastCalledWith("smart_life", "Plug", "online");
+      await t.plugin.executeOrder({ sourceDeviceId: "Plug" }, "switch_1", "ON");
+      expect(t.state.commands).toEqual([{ commands: [{ code: "switch_1", value: true }] }]);
+      t.live({ protocol: 4, data: { devId: "dev1", status: [{ code: "switch_1", value: true }] } });
+      expect(calls().at(-1)![0]).toMatchObject({ switch_1: true });
+      t.local.down = false;
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(calls().at(-1)![0]).toMatchObject({ power: 0, voltage: 235.1 });
+    });
+
+    it("keeps a device online when only the cloud is lost", async () => {
+      await beginBoth();
+      t.state.down = true;
+      t.clients[0].emit("close");
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(t.plugin.getStatus()).toBe("disconnected");
+      expect(t.deviceManager.updateDeviceStatus).toHaveBeenLastCalledWith("smart_life", "Plug", "online");
+    });
+  });
+
+  describe("over the local network alone", () => {
+    const beginLocal = (settings: Record<string, string>, device: Dps = LOCAL_PLUG) =>
+      begin({}, () => {
+        t.settings.clear();
+        for (const [k, v] of Object.entries(settings)) t.settings.set(`integration.smart_life.${k}`, v);
+        t.local.state = device;
+        t.state.down = true;
+      });
+    const alone = { local_devices: "dev1 = plug-1.local 3.4", local_secrets: LOCAL_KEY };
+
+    it("needs no cloud", async () => {
+      await beginLocal(alone);
+      expect(t.plugin.getStatus()).toBe("connected");
+      expect(t.opened).toMatchObject([{ deviceId: "dev1", protocolVersion: "3.4" }]);
+      expect(t.deviceManager.updateDeviceData).toHaveBeenLastCalledWith("smart_life", "dev1", { switch_1: true, power: 17.3, current: 0.08, voltage: 235.1 });
+      t.local.lose();
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(t.plugin.getStatus()).toBe("disconnected");
+      expect(t.deviceManager.updateDeviceStatus).toHaveBeenLastCalledWith("smart_life", "dev1", "offline");
+    });
+
+    it("keeps a steady thermostat fresh, and sets it by half degrees within its limits", async () => {
+      await beginLocal(alone, { "1": true, "2": 200, "3": 195, "4": "Manual", "6": false, "114": 30, "115": 5 });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(t.deviceManager.updateDeviceData).toHaveBeenLastCalledWith("smart_life", "dev1", { temp_set: 20, temp_current: 19.5 });
+      const order = t.plugin.executeOrder({ sourceDeviceId: "dev1" }, "temp_set", 21.3);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await order;
+      expect(t.local.writes).toEqual([{ "2": 215 }]);
+      await expect(t.plugin.executeOrder({ sourceDeviceId: "dev1" }, "temp_set", 31)).rejects.toThrow("between 5 and 30");
+    });
+
+    it("says what to correct, without the key", async () => {
+      await beginLocal({ local_devices: "dev1 = plug-1.local" });
+      expect(t.plugin.getStatusDetail()).toMatch(/need their local keys/);
+      await beginLocal(alone, { "1": true, "99": 1 });
+      expect(t.plugin.getStatus()).toBe("error");
+      expect(t.plugin.getStatusDetail()).toMatch(/not supported over the local network/);
+      expect(JSON.stringify(t.logger.error.mock.calls)).not.toContain(LOCAL_KEY);
+    });
+  });
+
+  it("reads the local devices", () => {
+    expect(readLocalDevices("Living room = a.local, id2=b.local 3.5", "")).toEqual([
+      { ref: "Living room", host: "a.local", version: "3.3", key: null },
+      { ref: "id2", host: "b.local", version: "3.5", key: null },
+    ]);
+    expect(readLocalDevices("", "")).toEqual([]);
+    for (const bad of ["a.local", "x =", "x = a.local 9", "x = a, X = b"]) expect(() => readLocalDevices(bad, "")).toThrow();
+    expect(() => readLocalDevices("x = a", "short")).toThrow("must be 16 characters, not 5");
+    expect(() => readLocalDevices("x = a", `${LOCAL_KEY} ${LOCAL_KEY}`)).toThrow("2 for 1");
+  });
+
+  it("declares in the manifest the settings it reads", () => {
+    const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8")) as { id: string; settings: unknown };
+    expect([manifest.id, manifest.settings]).toEqual([setup().plugin.id, setup().plugin.getSettingsSchema()]);
+  });
+
   it("says when the session code is not valid", async () => {
-    await begin({}, () => t.settings.set("integration.tuya_cloud.session", "nonsense"));
+    await begin({}, () => t.settings.set("integration.smart_life.session_token", "nonsense"));
     expect(t.plugin.getStatus()).toBe("error");
   });
 });
@@ -352,7 +500,7 @@ describe("with the user's own developer project", () => {
 
   const begin = async (over: Record<string, string> = PROJECT) => {
     const seen = { urls: [] as string[], bodies: [] as unknown[], on: false, logins: 0, voided: false };
-    const settings = new Map(Object.entries(over).map(([k, v]) => [`integration.tuya_cloud.${k}`, v]));
+    const settings = new Map(Object.entries(over).map(([k, v]) => [`integration.smart_life.${k}`, v]));
     const device = (id: string) => ({
       id, name: id, category: "cz", online: true, status: [{ code: "switch_1", value: seen.on }],
     });
@@ -430,7 +578,7 @@ describe("with the user's own developer project", () => {
   });
 
   it("wins over a session code, and says what to check when Tuya refuses it", async () => {
-    await begin({ session: encodeSession(session()), access_id: "id", access_secret: "wrong" });
+    await begin({ session_token: encodeSession(session()), access_id: "id", access_secret: "wrong" });
     expect(plugin!.getStatusDetail()).toMatch(/sign invalid.*developer project/);
   });
 
