@@ -126,12 +126,19 @@ function setup(over = {}) {
   const settings = new Map([["integration.smart_life.session_token", encodeSession(session(over))]]);
   const state = {
     refreshToken: "rt", refreshes: 0, down: false, specs: PLUG as object, reportTypes: [] as object[], commands: [] as unknown[],
+    /** Another device, listed first, that Tuya refuses to describe or describes badly. */
+    bad: null as null | { id: string; answer: "refused" | "unreadable" | "good" }, asked: 0,
     device: { id: "dev1", name: "Plug", category: "cz", online: true, status: [{ code: "switch_1", value: false }] },
   };
   // Decrypts and encrypts as Tuya does, with the refresh token it holds.
   const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
     if (state.down) throw new Error("network down");
     const { pathname } = new URL(String(input));
+    if (state.bad && pathname.includes(`/${state.bad.id}/`) && state.bad.answer !== "good") {
+      if (pathname.endsWith("/specifications")) state.asked++;
+      if (state.bad.answer === "refused") return new Response(JSON.stringify({ success: false, code: 2009, msg: "not supported" }));
+      return new Response(JSON.stringify({ success: true, t: Date.now(), result: {} }));
+    }
     const { secret } = requestKeys(new Headers(init?.headers).get("X-requestId")!, state.refreshToken);
     let result: unknown = true;
     if (pathname.startsWith("/v1.0/m/token/")) {
@@ -139,7 +146,7 @@ function setup(over = {}) {
       state.refreshToken = "rt2";
       result = { accessToken: "at2", refreshToken: "rt2", expireTime: 7200 };
     } else if (pathname.endsWith("/homes")) result = [{ ownerId: 7, name: "Home" }];
-    else if (pathname.endsWith("/home/devices")) result = [state.device];
+    else if (pathname.endsWith("/home/devices")) result = [...(state.bad ? [{ ...state.device, id: state.bad.id, name: "Bad" }] : []), state.device];
     else if (pathname.endsWith("/specifications")) result = state.specs;
     else if (pathname.endsWith("/status")) result = { dpStatusRelationDTOS: [relation(1, "switch_1")] };
     else if (pathname.endsWith("/custom-type")) result = false;
@@ -220,6 +227,43 @@ describe("Smart Life plugin", () => {
     t.state.down = false;
     await vi.advanceTimersByTimeAsync(60_000);
     expect(t.plugin.getStatus()).toBe("connected");
+  });
+
+  it("waits longer and longer when Tuya closes each connection at once", async () => {
+    await begin();
+    const closeAll = () => t.clients.forEach((c) => c.emit("close"));
+    for (let s = 0; s < 1_800; s++) {
+      closeAll();
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    // 5 s, 10 s, 20 s... up to 5 minutes, not every 5 seconds.
+    expect(t.clients.length).toBeLessThan(15);
+    // The reads still work: the devices stay online.
+    expect(t.deviceManager.updateDeviceStatus).not.toHaveBeenCalledWith("smart_life", "Plug", "offline");
+    // A connection that lasts brings the short wait back.
+    await vi.advanceTimersByTimeAsync(6 * 60_000);
+    const before = t.clients.length;
+    closeAll();
+    await vi.advanceTimersByTimeAsync(5_100);
+    expect(t.clients.length).toBe(before + 1);
+  });
+
+  it.each(["refused", "unreadable"] as const)("goes on without a device whose description is %s", async (answer) => {
+    await begin({}, () => { t.state.bad = { id: "dev0", answer }; });
+    expect(t.plugin.getStatus()).toBe("connected");
+    expect(t.plugin.getStatusDetail()).toContain("could not describe: 1");
+    expect(t.logger.warn).toHaveBeenCalledWith(expect.objectContaining({ device: "Bad" }), expect.stringContaining("skipped"));
+    expect(t.deviceManager.updateDeviceStatus).toHaveBeenCalledWith("smart_life", "Bad", "offline");
+    await t.plugin.executeOrder({ sourceDeviceId: "Plug" }, "switch_1", true);
+    expect(t.state.commands).toHaveLength(1);
+    // Asked for again less and less often, then taken when Tuya answers.
+    await vi.advanceTimersByTimeAsync(24 * 3_600_000);
+    expect(t.state.asked).toBeGreaterThan(3);
+    expect(t.state.asked).toBeLessThan(30);
+    t.state.bad!.answer = "good";
+    await vi.advanceTimersByTimeAsync(7 * 3_600_000);
+    expect(t.clients.at(-1)!.topics).toContain("dev/dev0/pen");
+    expect(t.plugin.getStatusDetail()).toBeNull();
   });
 
   it("keeps a renamed device, and never shows an offline one online", async () => {
@@ -418,6 +462,17 @@ describe("Smart Life plugin", () => {
       t.local.down = false;
       await vi.advanceTimersByTimeAsync(300_000);
       expect(calls().at(-1)![0]).toMatchObject({ power: 0, voltage: 235.1 });
+    });
+
+    it("reaches a device locally even when Tuya refuses to describe it", async () => {
+      await begin({}, () => {
+        t.state.bad = { id: "dev0", answer: "refused" };
+        t.state.device = { ...t.state.device, local_key: LOCAL_KEY } as typeof t.state.device;
+        t.settings.set("integration.smart_life.local_devices", "Bad = 127.0.0.1");
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(t.opened).toMatchObject([{ deviceId: "dev0" }]);
+      expect(t.deviceManager.updateDeviceStatus).toHaveBeenLastCalledWith("smart_life", "Bad", "online");
     });
 
     it("keeps a device online when only the cloud is lost", async () => {

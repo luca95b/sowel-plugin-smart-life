@@ -1,6 +1,6 @@
 {
   "name": "sowel-plugin-smart-life",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Sowel plugin: Smart Life / Tuya devices, through the cloud or over the local network",
   "type": "module",
   "main": "dist/index.js",

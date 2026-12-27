@@ -2,7 +2,7 @@
   "id": "smart_life",
   "type": "integration",
   "name": "Smart Life / Tuya",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Smart Life and Tuya devices, through the cloud or over the local network: plugs and thermostats",
   "icon": "Plug",
   "repo": "luca95b/sowel-plugin-smart-life",

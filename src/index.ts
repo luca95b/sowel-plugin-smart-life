@@ -82,6 +82,10 @@ const RETRY_MIN_MS = 5_000;
 const RETRY_MAX_MS = 5 * 60_000;
 /** Failed connections in a row before the devices are shown offline (about 35 s). */
 const OFFLINE_AFTER = 3;
+/** A live connection that lasts less counts as one more failure: the next wait gets longer. */
+const STABLE_MS = 60_000;
+/** Longest wait before a device Tuya refused to describe is asked for again: each try costs up to three requests. */
+const REFUSED_MAX_MS = 6 * 60 * 60_000;
 /** A device may echo an order before it settles on the value it really applies. */
 const SETTLE_MS = 10_000;
 
@@ -148,6 +152,8 @@ class SmartLifePlugin {
   private readonly locals = new Map<string, Local>();
   private localDevices: LocalDevice[] = [];
   private readonly unknownRefs = new Set<string>();
+  /** The devices that could not be described, by Tuya device id. */
+  private readonly refused = new Map<string, { failures: number; retryAt: number }>();
   private client: Cloud | null = null;
   private stopper: AbortController | null = null;
   private status: IntegrationStatus = "disconnected";
@@ -250,6 +256,7 @@ class SmartLifePlugin {
     for (const local of this.locals.values()) local.session.stop();
     this.locals.clear();
     this.unknownRefs.clear();
+    this.refused.clear();
     for (const known of this.devices.values()) known.settling.forEach((timer) => clearTimeout(timer));
     this.devices.clear();
     this.setStatus("disconnected", null);
@@ -282,9 +289,8 @@ class SmartLifePlugin {
       const device = devices.find((d) =>
         [d.id, d.name.trim(), this.devices.get(d.id)?.sourceId].some((name) => name?.toLowerCase() === ref),
       );
-      const known = device && this.devices.get(device.id);
       const key = wanted.key ?? device?.local_key;
-      if (!device || !known || !key) {
+      if (!device || !key) {
         if (this.unknownRefs.has(ref)) continue;
         this.unknownRefs.add(ref);
         this.deps.logger.warn(
@@ -293,7 +299,7 @@ class SmartLifePlugin {
         );
         continue;
       }
-      this.openLocal(device.id, known.sourceId, { ...wanted, key });
+      this.openLocal(device.id, this.sourceIdOf(device), { ...wanted, key });
     }
   }
 
@@ -391,13 +397,17 @@ class SmartLifePlugin {
 
   private async run(client: Cloud, signal: AbortSignal): Promise<void> {
     let failures = 0;
+    let readyAt = Infinity;
     const onReady = (): void => {
-      failures = 0;
-      this.setStatus("connected", this.devices.size === 0 ? "No device in this Tuya account" : null);
+      readyAt = Date.now();
+      const none = this.devices.size === 0 ? "No device in this Tuya account" : null;
+      this.setStatus("connected", this.refused.size > 0 ? `Devices Tuya could not describe: ${this.refused.size}, see the logs` : none);
     };
     while (!signal.aborted) {
+      let read = false;
       try {
         await this.readAll(client, signal);
+        read = true;
         if (!client.getLiveConfig) {
           if (signal.aborted) return;
           onReady();
@@ -411,11 +421,15 @@ class SmartLifePlugin {
         await this.listen(client, config, signal, onReady);
       } catch (err) {
         if (signal.aborted) return;
+        if (Date.now() - readyAt >= STABLE_MS) failures = 0;
+        readyAt = Infinity;
         failures++;
+        // It may come from the same loss: ask again with the next read.
+        this.refused.clear();
         const reason = err instanceof Error ? err.message : String(err);
         this.deps.logger.warn({ err, failures }, "Tuya connection lost, retrying");
         this.setStatus("disconnected", `${reason}. If it lasts, ${this.hint}`);
-        if (failures >= OFFLINE_AFTER) this.setAllOffline();
+        if (!read && failures >= OFFLINE_AFTER) this.setAllOffline();
         await sleep(Math.min(RETRY_MIN_MS * 2 ** (failures - 1), RETRY_MAX_MS), signal);
       }
     }
@@ -436,7 +450,9 @@ class SmartLifePlugin {
         // The credentials are for one connection: a new one asks for others.
         reconnectPeriod: 0,
       });
+      let ended = false;
       const end = (err?: Error): void => {
+        ended = true;
         clearTimeout(expiry);
         clearInterval(resync);
         signal.removeEventListener("abort", onAbort);
@@ -457,7 +473,10 @@ class SmartLifePlugin {
       signal.addEventListener("abort", onAbort);
 
       mqtt.on("connect", () => {
-        mqtt.subscribe(config.topics, (err) => (err ? end(err) : onReady()));
+        mqtt.subscribe(config.topics, (err) => {
+          if (err) end(err);
+          else if (!ended) onReady();
+        });
       });
       mqtt.on("message", (_topic, payload) => this.onMessage(payload));
       mqtt.on("error", (err) => end(err));
@@ -503,10 +522,11 @@ class SmartLifePlugin {
     const seen = new Set<string>();
     const devices = await client.getDevices();
     for (const device of devices) {
-      const known = this.devices.get(device.id) ?? (await this.discover(client, device));
-      if (signal.aborted) return;
-      this.devices.set(device.id, known);
       seen.add(device.id);
+      const known = this.devices.get(device.id) ?? (await this.tryDiscover(client, device, signal));
+      if (signal.aborted) return;
+      if (!known) continue;
+      this.devices.set(device.id, known);
       // Sowel marks a device online when it receives data: none for one that is offline.
       if (device.online) {
         // The last energy increment is there too, already counted.
@@ -516,6 +536,7 @@ class SmartLifePlugin {
       }
       this.setOnline(known, device.online);
     }
+    for (const id of this.refused.keys()) if (!seen.has(id)) this.refused.delete(id);
     for (const [id, known] of this.devices) {
       if (seen.has(id)) continue;
       this.locals.get(id)?.session.stop();
@@ -524,6 +545,29 @@ class SmartLifePlugin {
       this.devices.delete(id);
     }
     this.openLocals(devices);
+  }
+
+  /** Null when Tuya does not describe the device: the others must not wait for it. */
+  private async tryDiscover(client: Cloud, device: TuyaDevice, signal: AbortSignal): Promise<Known | null> {
+    const before = this.refused.get(device.id);
+    if (before && Date.now() < before.retryAt) return null;
+    try {
+      const known = await this.discover(client, device);
+      this.refused.delete(device.id);
+      return known;
+    } catch (err) {
+      if (signal.aborted) return null;
+      const failures = (before?.failures ?? 0) + 1;
+      const wait = Math.min(POLL_EVERY_MS * 2 ** (failures - 1), REFUSED_MAX_MS);
+      this.refused.set(device.id, { failures, retryAt: Date.now() + wait });
+      const sourceId = this.sourceIdOf(device);
+      this.deps.logger.warn({ err, device: sourceId, failures }, "Could not describe a Tuya device, skipped");
+      // Sowel may know it from an earlier run.
+      if (!this.locals.get(device.id)?.session.online) {
+        this.deps.deviceManager.updateDeviceStatus(INTEGRATION_ID, sourceId, "offline");
+      }
+      return null;
+    }
   }
 
   private async discover(client: Cloud, device: TuyaDevice): Promise<Known> {

@@ -8,7 +8,7 @@ For the dé EV charger, see [sowel-plugin-tuya](https://github.com/mchacher/sowe
 
 ## Setup
 
-Install it in Sowel from **Connections > Add > Personal sources**: `luca95b/sowel-plugin-smart-life`.
+In Sowel, open **Connections > Add** and choose **Smart Life / Tuya**.
 
 Pair the devices with the Smart Life or Tuya Smart app, as usual. Then choose a way to reach them. The local network can be added to either sign-in, or used alone.
 
@@ -106,6 +106,7 @@ is switched back on, until the plug measures again. Do not run a recipe that dec
 - The QR code login uses the public client identifier of Home Assistant's integration: Tuya has no
   self-service way to get another one, and may close it.
 - Lights' colours, cameras and Tuya scenes are not supported.
+- A device that Tuya refuses to describe is skipped, with a warning in the logs, and asked for again later.
 - A device renamed in the app keeps its first name in Sowel; rename it there.
 
 ## Development
