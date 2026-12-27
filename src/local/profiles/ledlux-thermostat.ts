@@ -49,7 +49,7 @@ export const ledluxThermostat: ProductProfile = {
   },
 
   data: [
-    { key: "switch", type: "boolean", category: "power" },
+    { key: "switch", type: "boolean", category: "on_off_state" },
     { key: "temp_set", type: "number", category: "setpoint", unit: "°C" },
     { key: "temp_current", type: "number", category: "temperature", unit: "°C" },
     { key: "child_lock", type: "boolean", category: "generic" },

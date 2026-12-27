@@ -7,7 +7,7 @@
   "icon": "Plug",
   "repo": "luca95b/sowel-plugin-smart-life",
   "author": "luca95b",
-  "sowelVersion": ">=1.102.1",
+  "sowelVersion": ">=1.109.0",
   "settings": [
     { "key": "session_token", "label": "Session code", "type": "password", "required": false },
     { "key": "access_id", "label": "Access ID", "type": "text", "required": false },
