@@ -39,7 +39,7 @@ describe("DeviceMap", () => {
   it("maps a metering plug", () => {
     const map = new DeviceMap("cz", PLUG, null);
     expect(map.data.map((d) => [d.key, d.category, d.unit])).toEqual([
-      ["switch_1", "light_state", undefined],
+      ["switch_1", "on_off_state", undefined],
       ["power", "power", "W"],
       ["current", "current", "A"],
     ]);
@@ -55,7 +55,7 @@ describe("DeviceMap", () => {
   it("maps a thermostat, its presets apart from its modes", () => {
     const map = new DeviceMap("wk", thermostat(["auto", "manual"]), null);
     expect(map.data.map((d) => [d.key, d.category])).toEqual([
-      ["switch", "power"], ["temp_set", "setpoint"], ["temp_current", "temperature"], ["mode", "generic"],
+      ["switch", "on_off_state"], ["temp_set", "setpoint"], ["temp_current", "temperature"], ["mode", "generic"],
     ]);
     expect(map.orders[1]).toEqual({
       key: "temp_set", type: "number", category: "set_setpoint", unit: "°C", min: 5, max: 35, step: 0.5,

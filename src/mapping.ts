@@ -104,7 +104,7 @@ class Point {
 
     if (spec.type === "Boolean") {
       const onOff = SWITCH.test(code);
-      const category = !onOff ? "generic" : climate ? "power" : "light_state";
+      const category = onOff ? "on_off_state" : "generic";
       this.declaration = { key: code, type: "boolean", category };
     } else if (spec.type === "Enum") {
       this.declaration = {
@@ -133,7 +133,7 @@ class Point {
   order(): DiscoveredOrder {
     const { category: read, ...rest } = this.declaration;
     const category =
-      { light_state: "toggle_power", power: "toggle_power", setpoint: "set_setpoint", operation_mode: "set_operation_mode" }[
+      { on_off_state: "toggle_power", setpoint: "set_setpoint", operation_mode: "set_operation_mode" }[
         read
       ] ?? "generic";
     if (rest.type === "boolean") return { ...rest, category, valueOn: true, valueOff: false };

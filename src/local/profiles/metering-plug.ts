@@ -28,7 +28,7 @@ export const meteringPlug: ProductProfile = {
   },
 
   data: [
-    { key: "switch_1", type: "boolean", category: "light_state" },
+    { key: "switch_1", type: "boolean", category: "on_off_state" },
     { key: "power", type: "number", category: "power", unit: "W" },
     { key: "current", type: "number", category: "current", unit: "A" },
     { key: "voltage", type: "number", category: "voltage", unit: "V" },
